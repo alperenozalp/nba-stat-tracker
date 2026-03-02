@@ -1,0 +1,185 @@
+ router.post("/register", async (req, res) => {
+    try {
+      const {
+        email,
+        password,
+        firstname,
+        surname,
+        title,
+        public_slug,
+      } = req.body;
+  
+      // basit validation
+      if (!email || !password || !firstname || !surname || !title || !public_slug) {
+        return res.status(400).json({ message: "Missing required fields" });
+      }
+  
+      // email veya public_slug zaten var mı?
+      const [existing] = await pool.query(
+        "SELECT id FROM users WHERE email = ? OR public_slug = ?",
+        [email, public_slug]
+      );
+  
+      if (existing.length > 0) {
+        return res
+          .status(409)
+          .json({ message: "Email or public_slug already in use" });
+      }
+  
+      // şifreyi hashle
+      const hashed = await bcrypt.hash(password, 10);
+  
+      // 1) kullanıcıyı ekle ve insertId al
+      const [result] = await pool.query(
+        `INSERT INTO users (email, password_hash, firstname, surname, title, public_slug)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [email, hashed, firstname, surname, title, public_slug]
+      );
+  
+      const userId = result.insertId;
+  
+      // 2) email_verifications tablosu için token üret
+      const token = crypto.randomBytes(32).toString("hex");
+  
+      await pool.query(
+        `INSERT INTO email_verifications (user_id, token)
+         VALUES (?, ?)`,
+        [userId, token]
+      );
+  
+      // 3) Şimdilik mail göndermiyoruz, sadece verify linkini logluyoruz
+      const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
+      const verifyUrl = `${frontendUrl}/verify-email?token=${token}`;
+      console.log("EMAIL VERIFICATION LINK:", verifyUrl);
+  
+      return res.status(201).json({
+        message: "Account created. Please check your email to verify your account.",
+      });
+    } catch (err) {
+      console.error("Register error:", err);
+      return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+// POST /api/login
+router.post("/login", async (req, res) => {
+    try {
+      const { email, password } = req.body;
+  
+      if (!email || !password) {
+        return res.status(400).json({ message: "Email and password required" });
+      }
+  
+      const [rows] = await pool.query(
+        "SELECT id, email, password_hash, firstname, surname, title, public_slug FROM users WHERE email = ?",
+        [email]
+      );
+  
+      if (rows.length === 0) {
+        return res.status(401).json({ message: "Invalid credentials" });
+      }
+  
+      const user = rows[0];
+  
+      // 1) şifre kontrolü
+      const ok = await bcrypt.compare(password, user.password_hash);
+      if (!ok) {
+        return res.status(401).json({ message: "Invalid credentials" });
+      }
+  
+      // 2) email_verifications tablosunda verified_at kontrolü
+      const [verRows] = await pool.query(
+        `SELECT verified_at
+         FROM email_verifications
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [user.id]
+      );
+  
+      if (verRows.length === 0 || !verRows[0].verified_at) {
+        return res.status(403).json({
+          message: "Please verify your email before logging in.",
+        });
+      }
+  
+      // 3) buraya geldiyse: hem şifre doğru hem email doğrulanmış
+      const token = jwt.sign(
+        { userId: user.id },
+        process.env.JWT_SECRET || "dev_secret",
+        { expiresIn: "7d" }
+      );
+  
+      delete user.password_hash;
+  
+      return res.json({
+        token,
+        user,
+      });
+    } catch (err) {
+      console.error("Login error:", err);
+      return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+  
+// GET /api/me
+router.get("/me", authRequired, async (req, res) => {
+    try {
+      const userId = req.userId;
+  
+      const [rows] = await pool.query(
+        "SELECT id, email, firstname, surname, title, public_slug, created_at FROM users WHERE id = ?",
+        [userId]
+      );
+  
+      if (rows.length === 0) {
+        return res.status(404).json({ message: "User not found" });
+      }
+  
+      return res.json({ user: rows[0] });
+    } catch (err) {
+      console.error("Me error:", err);
+      return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+  // GET /api/verify-email?token=...
+router.get("/verify-email", async (req, res) => {
+    try {
+      const { token } = req.query;
+  
+      if (!token) {
+        return res.status(400).json({ message: "Missing token" });
+      }
+  
+      // token'ı email_verifications tablosunda ara
+      const [rows] = await pool.query(
+        `SELECT id, user_id, verified_at
+         FROM email_verifications
+         WHERE token = ?`,
+        [token]
+      );
+  
+      if (rows.length === 0) {
+        return res.status(400).json({ message: "Invalid or expired verification link." });
+      }
+  
+      const record = rows[0];
+  
+      // zaten doğrulanmışsa
+      if (record.verified_at) {
+        return res.json({ message: "Email already verified. You can log in." });
+      }
+  
+      // şimdi doğrula
+      await pool.query(
+        `UPDATE email_verifications
+         SET verified_at = NOW()
+         WHERE id = ?`,
+        [record.id]
+      );
+  
+      return res.json({ message: "Email verified successfully. You can now log in." });
+    } catch (err) {
+      console.error("Verify email error:", err);
+      return res.status(500).json({ message: "Internal server error" });
+    }
+  });
